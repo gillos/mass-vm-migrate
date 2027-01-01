@@ -12,6 +12,8 @@ the review screen.
   `GOVC_USERNAME` and `GOVC_INSECURE` work too.
 - Self-signed vCenter certificate: use `-ca ca.pem`, or `-insecure` to skip verification.
 - `-parallel N` sets how many run at once (default 4; `+`/`-` on the review screen).
+- On the VM screen, `s` cycles the sort between name, disk used and disk size (provisioned),
+  largest first, and `p` hides or shows powered-off VMs. Selected VMs stay selected when hidden.
 - Pools are matched by path under the cluster, then by unique name. VMs without
   a match, in a vApp, or lacking network or storage access in the destination are skipped.
 - DRS places the VM if the destination has it on; otherwise the usable host with

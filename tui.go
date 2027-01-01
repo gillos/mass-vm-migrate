@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -47,6 +48,19 @@ type (
 	tickMsg      struct{}
 )
 
+type vmSort int
+
+const (
+	sortName vmSort = iota
+	sortDiskUsed
+	sortDiskSize
+	numSorts
+)
+
+func (s vmSort) String() string {
+	return [...]string{"name", "disk used", "disk size"}[s]
+}
+
 type job struct {
 	Plan
 	Event
@@ -68,6 +82,8 @@ type model struct {
 	inv      *Inventory
 	list     picker
 	vmList   picker // kept so going back preserves the selection
+	vmSort   vmSort
+	hideOff  bool
 	picked   []VM
 	plans    []Plan
 	ds       *Datastore
@@ -139,6 +155,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case inventoryMsg:
 		m.inv = msg.Inventory
 		m.vmList = vmPicker(m.inv)
+		m.arrangeVMs()
 		m.screen = scrVMs
 	case eventMsg:
 		j := &m.jobs[msg.Index]
@@ -210,6 +227,12 @@ func (m *model) key(k tea.KeyMsg) tea.Cmd {
 			m.showDest()
 		case "r":
 			return m.loadInventory()
+		case "s":
+			m.vmSort = (m.vmSort + 1) % numSorts
+			m.arrangeVMs()
+		case "p":
+			m.hideOff = !m.hideOff
+			m.arrangeVMs()
 		case "enter":
 			m.picked = nil
 			for i, v := range m.inv.VMs {
@@ -335,7 +358,7 @@ func (m *model) showDest() {
 	m.list = newPicker(clusterRows(m.dests), false)
 }
 
-const vmHeader = "NAME                                POWER RESOURCE POOL           MEMORY     DISK DATASTORE"
+const vmHeader = "NAME                                POWER RESOURCE POOL           MEMORY DISK USED DISK SIZE DATASTORE"
 
 func vmPicker(inv *Inventory) picker {
 	rows := make([]string, len(inv.VMs))
@@ -351,10 +374,32 @@ func vmPicker(inv *Inventory) picker {
 		case "suspended":
 			power = "susp"
 		}
-		rows[i] = fmt.Sprintf("%s %s %s %8s %8s %s", cell(v.Name, 35), cell(power, 5), cell(v.Pool.String(), 22),
-			size(v.MemMB<<20), size(v.DiskBytes), strings.Join(ds, ", "))
+		rows[i] = fmt.Sprintf("%s %s %s %8s %9s %9s %s", cell(v.Name, 35), cell(power, 5), cell(v.Pool.String(), 22),
+			size(v.MemMB<<20), size(v.DiskBytes), size(v.DiskSize), strings.Join(ds, ", "))
 	}
 	return newPicker(rows, true)
+}
+
+// arrangeVMs applies the sort and the powered-off filter to the VM list.
+// Selections are kept, including those of VMs that become hidden.
+func (m *model) arrangeVMs() {
+	vms := m.inv.VMs // sorted by name
+	order := make([]int, 0, len(vms))
+	for i, v := range vms {
+		if !m.hideOff || v.Power != "poweredOff" {
+			order = append(order, i)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		switch m.vmSort {
+		case sortDiskUsed:
+			return cmp.Compare(vms[b].DiskBytes, vms[a].DiskBytes)
+		case sortDiskSize:
+			return cmp.Compare(vms[b].DiskSize, vms[a].DiskSize)
+		}
+		return 0
+	})
+	m.vmList.order, m.vmList.cur = order, 0
 }
 
 func (m *model) showStorage() {
@@ -402,8 +447,17 @@ func (m *model) View() string {
 		foot = []string{dim.Render("↑↓ move • / filter • enter choose • esc back • q quit")}
 	case scrVMs:
 		list = &m.vmList
-		head = []string{accent.Render("Select VMs") + "  " + route, dim.Render("      " + vmHeader)}
-		foot = []string{fmt.Sprintf("%d of %d selected", len(list.sel), len(m.inv.VMs)),
+		title := accent.Render("Select VMs") + "  " + route + "  sorted by " + m.vmSort.String()
+		if m.hideOff {
+			title += ", powered-off hidden"
+		}
+		head = []string{title, dim.Render("      " + vmHeader)}
+		count := fmt.Sprintf("%d of %d selected", len(list.sel), len(m.inv.VMs))
+		if n := list.hiddenSel(); n > 0 {
+			count += yellow.Render(fmt.Sprintf(" (%d not shown)", n))
+		}
+		foot = []string{count,
+			dim.Render("s sort by name/disk used/disk size • p hide/show powered-off"),
 			dim.Render("space select • a all/none shown • / filter • enter next • r reload • esc back • q quit")}
 	case scrStorage:
 		head = []string{accent.Render("Storage") + "  " + route}
@@ -532,6 +586,7 @@ func (m *model) report(w io.Writer, logPath string) int {
 // picker is a scrolling, filterable list with optional multi-select.
 type picker struct {
 	rows      []string
+	order     []int // rows to list, in display order
 	multi     bool
 	sel       map[int]bool
 	filter    string
@@ -541,18 +596,33 @@ type picker struct {
 }
 
 func newPicker(rows []string, multi bool) picker {
-	return picker{rows: rows, multi: multi, sel: map[int]bool{}, page: 10}
+	order := make([]int, len(rows))
+	for i := range order {
+		order[i] = i
+	}
+	return picker{rows: rows, order: order, multi: multi, sel: map[int]bool{}, page: 10}
 }
 
 func (p *picker) shown() []int {
 	var out []int
 	f := strings.ToLower(p.filter)
-	for i, r := range p.rows {
-		if f == "" || strings.Contains(strings.ToLower(ansi.Strip(r)), f) {
+	for _, i := range p.order {
+		if f == "" || strings.Contains(strings.ToLower(ansi.Strip(p.rows[i])), f) {
 			out = append(out, i)
 		}
 	}
 	return out
+}
+
+// hiddenSel counts the selected rows that are not shown.
+func (p *picker) hiddenSel() int {
+	n := len(p.sel)
+	for _, i := range p.shown() {
+		if p.sel[i] {
+			n--
+		}
+	}
+	return n
 }
 
 func (p *picker) current() (int, bool) {

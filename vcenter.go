@@ -48,7 +48,8 @@ type VM struct {
 	Networks   []ref
 	Datastores []ref
 	MemMB      int64
-	DiskBytes  int64
+	DiskBytes  int64 // space used on the datastores
+	DiskSize   int64 // provisioned: used plus what thin disks can still grow to
 }
 
 type Host struct {
@@ -235,6 +236,7 @@ func loadInventory(ctx context.Context, c *vim25.Client, src, dst Cluster) (*Inv
 				MemMB: int64(m.Summary.Config.MemorySizeMB)}
 			if m.Summary.Storage != nil {
 				v.DiskBytes = m.Summary.Storage.Committed
+				v.DiskSize = m.Summary.Storage.Committed + m.Summary.Storage.Uncommitted
 			}
 			for _, r := range append(append([]ref{}, m.Network...), m.Datastore...) {
 				names[r] = true
